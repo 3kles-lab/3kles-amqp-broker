@@ -1,3 +1,11 @@
+## [3.4.1](http://gitlab.3kles.local/3kles/lib/corejs/3kles-amqp-broker/compare/v3.4.0...v3.4.1) (2026-12-14)
+
+
+### Bug Fixes
+
+* **deps:** update dependency lodash to ^4.18.1 [security] ([524ebd2](http://gitlab.3kles.local/3kles/lib/corejs/3kles-amqp-broker/commit/524ebd2470838cb27a4ae0a53f98e94a08988d4c))
+* **deps:** update dependency uuid to v11 [security] ([66389f9](http://gitlab.3kles.local/3kles/lib/corejs/3kles-amqp-broker/commit/66389f96e5afe03f5fe77aa8889d4b6f78acc7f6))
+
 # [3.4.0](http://gitlab.3kles.local/3kles/lib/corejs/3kles-amqp-broker/compare/v3.3.2...v3.4.0) (2026-11-23)
 
 
