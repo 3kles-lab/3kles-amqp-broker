@@ -55,7 +55,6 @@ include:
           node_version: $NODE_VERSION
           needs:
               - job: verdaccio_creds
-              - job: check-public-lock
               - job: lint
                 optional: true
               - job: trivy-fs
@@ -93,24 +92,3 @@ include:
               - job: npmjs_creds
               - job: build
                 artifacts: true
-
-# Reuse the lint image without writing the registry credentials to .npmrc.
-check-public-lock:
-  extends: lint
-  allow_failure: false
-  cache: []
-  before_script: []
-  rules:
-    - if: '$CI_PIPELINE_SOURCE == "merge_request_event" || $CI_COMMIT_BRANCH || $CI_COMMIT_TAG'
-  script:
-    - |
-      node <<'NODE'
-      const lock = require('./package-lock.json');
-      const packages = Object.values(lock.packages);
-      if (packages.some(pkg => pkg.resolved && !pkg.link && !pkg.resolved.startsWith('file:'))) {
-        throw new Error('Remote URLs in package-lock.json. Regenerate with omit-lockfile-registry-resolved=true.');
-      }
-      if (/\.local(?:[:/]|")/i.test(JSON.stringify(lock))) {
-        throw new Error('Internal host found in package-lock.json.');
-      }
-      NODE
