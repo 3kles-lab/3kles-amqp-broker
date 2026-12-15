@@ -13,11 +13,11 @@ stages:
 include:
     - component: $CI_SERVER_FQDN/cicd/ci-components/ci-components-secrets/vault-kv-export@1.2.0
       inputs:
-          job_name: 'nexus_creds'
+          job_name: 'verdaccio_creds'
           stage: 'prepare'
-          vault_role: gitlab-nexus
+          vault_role: gitlab-verdaccio
           kv_mount: ci
-          secret_path: nexus
+          secret_path: verdaccio
           mappings: |
               NPM_TOKEN=token
 
@@ -39,6 +39,9 @@ include:
       inputs:
           node_version: $NODE_VERSION
           stage: 'quality'
+          auth_token: $NPM_TOKEN
+          needs:
+              - job: verdaccio_creds
 
     - component: $CI_SERVER_FQDN/cicd/ci-components/ci-components-security/trivy-fs@1.1.1
       inputs:
@@ -51,7 +54,7 @@ include:
           auth_token: $NPM_TOKEN
           node_version: $NODE_VERSION
           needs:
-              - job: nexus_creds
+              - job: verdaccio_creds
               - job: check-public-lock
               - job: lint
                 optional: true
@@ -75,7 +78,7 @@ include:
           registry_url: $NPM_PRIVATE_REGISTRY_3KLES
           auth_token: $NPM_TOKEN
           needs:
-              - job: nexus_creds
+              - job: verdaccio_creds
               - job: build
                 artifacts: true
 
