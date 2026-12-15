@@ -1,3 +1,10 @@
+## [3.4.2](http://gitlab.3kles.local/3kles/lib/corejs/3kles-amqp-broker/compare/v3.4.1...v3.4.2) (2026-12-15)
+
+
+### Bug Fixes
+
+* **ci:** restore npm authentication with Verdaccio ([d796286](http://gitlab.3kles.local/3kles/lib/corejs/3kles-amqp-broker/commit/d796286a75f89d2af32288096572b874c3ceed77))
+
 ## [3.4.1](http://gitlab.3kles.local/3kles/lib/corejs/3kles-amqp-broker/compare/v3.4.0...v3.4.1) (2026-12-14)
 
 
