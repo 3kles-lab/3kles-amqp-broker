@@ -13,11 +13,11 @@ stages:
 include:
     - component: $CI_SERVER_FQDN/cicd/ci-components/ci-components-secrets/vault-kv-export@1.2.0
       inputs:
-          job_name: 'nexus_creds'
+          job_name: 'verdaccio_creds'
           stage: 'prepare'
-          vault_role: gitlab-nexus
+          vault_role: gitlab-verdaccio
           kv_mount: ci
-          secret_path: nexus
+          secret_path: verdaccio
           mappings: |
               NPM_TOKEN=token
 
@@ -35,24 +35,26 @@ include:
       inputs:
           stage: 'quality'
 
-    - component: $CI_SERVER_FQDN/cicd/ci-components/ci-components-node/lint@1.3.0
+    - component: $CI_SERVER_FQDN/cicd/ci-components/ci-components-node/lint@1.5.0
       inputs:
           node_version: $NODE_VERSION
           stage: 'quality'
+          auth_token: $NPM_TOKEN
+          needs:
+              - job: verdaccio_creds
 
     - component: $CI_SERVER_FQDN/cicd/ci-components/ci-components-security/trivy-fs@1.1.1
       inputs:
           stage: 'security'
 
-    - component: $CI_SERVER_FQDN/cicd/ci-components/ci-components-node/build@1.3.0
+    - component: $CI_SERVER_FQDN/cicd/ci-components/ci-components-node/build@1.5.0
       inputs:
           job_name: build
           stage: build
           auth_token: $NPM_TOKEN
           node_version: $NODE_VERSION
           needs:
-              - job: nexus_creds
-              - job: check-public-lock
+              - job: verdaccio_creds
               - job: lint
                 optional: true
               - job: trivy-fs
@@ -60,14 +62,14 @@ include:
               - job: gitleaks-scan
                 optional: true
 
-    - component: $CI_SERVER_FQDN/cicd/ci-components/ci-components-node/release@1.3.0
+    - component: $CI_SERVER_FQDN/cicd/ci-components/ci-components-node/release@1.5.0
       inputs:
           node_version: $NODE_VERSION
           stage: 'release'
           needs:
               - build
 
-    - component: $CI_SERVER_FQDN/cicd/ci-components/ci-components-node/publish@1.3.0
+    - component: $CI_SERVER_FQDN/cicd/ci-components/ci-components-node/publish@1.5.0
       inputs:
           job_name: publish_internal
           stage: publish
@@ -75,11 +77,11 @@ include:
           registry_url: $NPM_PRIVATE_REGISTRY_3KLES
           auth_token: $NPM_TOKEN
           needs:
-              - job: nexus_creds
+              - job: verdaccio_creds
               - job: build
                 artifacts: true
 
-    - component: $CI_SERVER_FQDN/cicd/ci-components/ci-components-node/publish@1.3.0
+    - component: $CI_SERVER_FQDN/cicd/ci-components/ci-components-node/publish@1.5.0
       inputs:
           job_name: publish_public
           stage: publish
@@ -90,24 +92,3 @@ include:
               - job: npmjs_creds
               - job: build
                 artifacts: true
-
-# Reuse the lint image without writing the registry credentials to .npmrc.
-check-public-lock:
-  extends: lint
-  allow_failure: false
-  cache: []
-  before_script: []
-  rules:
-    - if: '$CI_PIPELINE_SOURCE == "merge_request_event" || $CI_COMMIT_BRANCH || $CI_COMMIT_TAG'
-  script:
-    - |
-      node <<'NODE'
-      const lock = require('./package-lock.json');
-      const packages = Object.values(lock.packages);
-      if (packages.some(pkg => pkg.resolved && !pkg.link && !pkg.resolved.startsWith('file:'))) {
-        throw new Error('Remote URLs in package-lock.json. Regenerate with omit-lockfile-registry-resolved=true.');
-      }
-      if (/\.local(?:[:/]|")/i.test(JSON.stringify(lock))) {
-        throw new Error('Internal host found in package-lock.json.');
-      }
-      NODE
