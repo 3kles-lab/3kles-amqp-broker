@@ -4,6 +4,10 @@ import { setTimeout as wait } from 'node:timers/promises';
 import { ConnectionManager } from '../src/connection-manager';
 import { AmqpRpcTimeoutError } from '../src/errors';
 import { MessageBroker } from '../src/message-broker';
+import { QueueConsumer } from '../src/messaging/consumer/queue.consumer';
+import { NonRetryableError } from '../src/messaging/errors/non-retryable.error';
+import { RetryableError } from '../src/messaging/errors/retryable.error';
+import type { BrokerConfig } from '../src/types/broker';
 import { reconnectDelayWithJitter } from '../src/utils/delay';
 
 jest.mock('amqplib', () => ({ connect: jest.fn() }));
@@ -130,7 +134,7 @@ class FakeConnection extends EventEmitter {
 
 let nextManagerId = 0;
 
-async function setup(connections: FakeConnection[], rpc = false, confirm = false) {
+async function setup(connections: FakeConnection[], options: Pick<BrokerConfig, 'rpc' | 'confirm' | 'consumers'> = {}) {
     const connectMock = jest.mocked(connect);
     connectMock.mockReset();
     for (const connection of connections) {
@@ -146,8 +150,8 @@ async function setup(connections: FakeConnection[], rpc = false, confirm = false
     const broker = await MessageBroker.create(name, {
         connectionManager,
         logger: logger as any,
-        confirm,
-        rpc: { enabled: rpc },
+        rpc: { enabled: false },
+        ...options,
     });
     return { broker, connectionManager };
 }
@@ -175,16 +179,26 @@ function delivery(body: string, replyTo?: string): ConsumeMessage {
     };
 }
 
+function forcedClose(replyText: string) {
+    const reason = `Connection closed: 320 (CONNECTION-FORCED) with message "CONNECTION_FORCED - ${replyText}"`;
+    return Object.assign(new Error(reason), { code: 320 });
+}
+
 beforeEach(() => jest.clearAllMocks());
 
-test.each(['Closed via management plugin', 'Test UI - fermeture volontaire du service AMQP'])(
+test.each([
+    'Closed via management plugin',
+    'Test UI - fermeture volontaire du service AMQP',
+    'user \'worker\' is deleted',
+    'vhost \'/orders\' is deleted',
+    'permissions of user \'worker\' in vhost \'/orders\' were changed manually',
+])(
     'stays disconnected after an administrative close with reason "%s"',
     async (replyText) => {
         const initial = new FakeConnection([new FakeChannel('first')]);
         const replacement = new FakeConnection([new FakeChannel('second')]);
         const { broker, connectionManager } = await setup([initial, replacement]);
-        const reason = `Connection closed: 320 (CONNECTION-FORCED) with message "CONNECTION_FORCED - ${replyText}"`;
-        const error = Object.assign(new Error(reason), { code: 320 });
+        const error = forcedClose(replyText);
         const disconnected = once(broker, 'disconnected');
 
         initial.drop(error);
@@ -194,20 +208,24 @@ test.each(['Closed via management plugin', 'Test UI - fermeture volontaire du se
         expect(connectionManager.currentState).toBe('disconnected');
         expect(broker.started).toBe(false);
         expect(logger.warn).toHaveBeenCalledWith(
-            { connection: connectionManager.name, reason, code: 320, reconnect: false },
+            { connection: connectionManager.name, reason: error.message, code: 320, reconnect: false },
             '[AMQP] Connection closed',
         );
     },
 );
 
-test.each(["broker forced connection closure with reason 'shutdown'", 'Node was put into maintenance mode'])(
+test.each([
+    'broker forced connection closure with reason \'shutdown\'',
+    'Node was put into maintenance mode',
+    'permissions of user \'worker\' in vhost \'/\' were changed',
+    'permissions of user \'worker\' in vhost \'/orders\' were cleared',
+])(
     'logs the broker close reason "%s" and reconnects',
     async (replyText) => {
         const initial = new FakeConnection([new FakeChannel('first')]);
         const replacement = new FakeConnection([new FakeChannel('second')]);
         const { broker, connectionManager } = await setup([initial, replacement]);
-        const reason = `Connection closed: 320 (CONNECTION-FORCED) with message "CONNECTION_FORCED - ${replyText}"`;
-        const error = Object.assign(new Error(reason), { code: 320 });
+        const error = forcedClose(replyText);
         const recovered = once(broker, 'started');
         logger.warn.mockClear();
 
@@ -216,13 +234,34 @@ test.each(["broker forced connection closure with reason 'shutdown'", 'Node was 
 
         expect(logger.warn).toHaveBeenNthCalledWith(
             1,
-            { connection: connectionManager.name, reason, code: 320, reconnect: true },
+            { connection: connectionManager.name, reason: error.message, code: 320, reconnect: true },
             '[AMQP] Connection closed',
         );
         expect(logger.warn.mock.invocationCallOrder[0]).toBeLessThan(jest.mocked(connect).mock.invocationCallOrder[1]);
         expect(connectionManager.currentConnection).toBe(replacement);
     },
 );
+
+test('backs off while vhost access is revoked and restores consumers when access returns', async () => {
+    const initial = new FakeConnection([new FakeChannel('first')]);
+    const second = new FakeChannel('second');
+    const replacement = new FakeConnection([second]);
+    const { broker, connectionManager } = await setup([initial]);
+    await broker.assertQueue({ name: fixedQueue, options: exclusiveQueue });
+    await broker.consumeQueue(fixedQueue, jest.fn());
+    jest.mocked(connect)
+        .mockRejectedValueOnce(new Error('Access to vhost refused'))
+        .mockResolvedValueOnce(replacement as unknown as ChannelModel);
+    const recovered = once(broker, 'started');
+
+    initial.drop(forcedClose('permissions of user \'worker\' in vhost \'/\' were cleared'));
+    await recovered;
+
+    expect(connect).toHaveBeenCalledTimes(3);
+    expect(reconnectDelayWithJitter).toHaveBeenCalledTimes(1);
+    expect(connectionManager.currentConnection).toBe(replacement);
+    expect(second.consume.mock.calls.map(([queue]) => queue)).toEqual([fixedQueue]);
+});
 
 test('restores distinct generated queues and keeps bindings and consumer handles usable across reconnects', async () => {
     const first = new FakeChannel('first');
@@ -327,7 +366,7 @@ test('retries a locked named exclusive queue on fresh channels of the same conne
     const available = new FakeChannel('available');
     const initial = new FakeConnection([new FakeChannel('initial')]);
     const replacement = new FakeConnection([...lockedChannels, available]);
-    const { broker, connectionManager } = await setup([initial, replacement], false, true);
+    const { broker, connectionManager } = await setup([initial, replacement], { confirm: true });
     const brokerError = jest.fn();
     broker.on('broker_error', brokerError);
 
@@ -518,7 +557,7 @@ test('reports other queue declaration errors without retrying', async () => {
 test('recreates and consumes the generated RPC reply queue on the replacement channel', async () => {
     const initial = new FakeConnection([new FakeChannel('initial')]);
     const available = new FakeChannel('available');
-    const { broker } = await setup([initial, new FakeConnection([available])], true);
+    const { broker } = await setup([initial, new FakeConnection([available])], { rpc: { enabled: true } });
 
     const recovered = once(broker, 'started');
     initial.drop();
@@ -526,6 +565,23 @@ test('recreates and consumes the generated RPC reply queue on the replacement ch
 
     expect(available.assertQueue).toHaveBeenCalledWith('', { exclusive: true, autoDelete: true, durable: false });
     expect(available.consume).toHaveBeenCalledWith('amq.gen-available-1', expect.any(Function), { noAck: true });
+});
+
+test('declares a named RPC reply queue as durable and reuses it on reconnect', async () => {
+    const first = new FakeChannel('first');
+    const second = new FakeChannel('second');
+    const initial = new FakeConnection([first]);
+    const replyQueue = 'rpc.client.responses';
+    const { broker } = await setup([initial, new FakeConnection([second])], { rpc: { replyQueue } });
+
+    const recovered = once(broker, 'started');
+    initial.drop();
+    await recovered;
+
+    for (const channel of [first, second]) {
+        expect(channel.assertQueue).toHaveBeenCalledWith(replyQueue, { durable: true, exclusive: false, autoDelete: false });
+        expect(channel.consume).toHaveBeenCalledWith(replyQueue, expect.any(Function), { noAck: true });
+    }
 });
 
 test.each(['channel', 'connection'] as const)(
@@ -536,7 +592,7 @@ test.each(['channel', 'connection'] as const)(
             const first = new FakeChannel('first');
             const second = new FakeChannel('second');
             const initial = new FakeConnection([first]);
-            const { broker } = await setup([initial, new FakeConnection([second])], true);
+            const { broker } = await setup([initial, new FakeConnection([second])], { rpc: { enabled: true } });
             await broker.assertQueue({ name: fixedQueue, options: exclusiveQueue });
 
             const queueRequest = broker.requestQueue({ queue: fixedQueue, payload: 'old queue request', timeoutMs: 60_000 });
@@ -591,7 +647,7 @@ test('a connected RPC request still times out when the server does not reply', a
     jest.useFakeTimers();
     try {
         const channel = new FakeChannel('connected');
-        const { broker } = await setup([new FakeConnection([channel])], true);
+        const { broker } = await setup([new FakeConnection([channel])], { rpc: { enabled: true } });
         const result = broker.requestExchange({ exchange: 'events', routingKey: 'rpc', payload: {}, timeoutMs: 50 });
         const timedOut = expect(result).rejects.toBeInstanceOf(AmqpRpcTimeoutError);
         await Promise.resolve();
@@ -638,7 +694,7 @@ test.each(['consumeQueue', 'consumeRpcQueue'] as const)(
         const first = new FakeChannel('first');
         const replacement = new FakeChannel('replacement');
         const connection = new FakeConnection([first, replacement]);
-        const { broker, connectionManager } = await setup([connection], true, true);
+        const { broker, connectionManager } = await setup([connection], { rpc: { enabled: true }, confirm: true });
         const disconnected = jest.fn();
         connectionManager.on('disconnected', disconnected);
         await broker.assertQueue({ name: fixedQueue, options: exclusiveQueue });
@@ -804,6 +860,64 @@ test('restoration keeps one subscription per handle when consumers are registere
     expect(second.consume.mock.calls.map(([queue]) => queue)).toEqual([fixedQueue, newQueue, pausedQueue]);
     await first.consume.mock.calls[0][1](null);
     expect(second.consume).toHaveBeenCalledTimes(3);
+});
+
+test('QueueConsumer counts retryable failures and discards permanent failures without requeue', async () => {
+    const channel = new FakeChannel('consumer');
+    const { broker } = await setup([new FakeConnection([channel])]);
+    await broker.assertQueue({ name: fixedQueue, options: exclusiveQueue });
+    const handle = jest.fn()
+        .mockRejectedValueOnce(new RetryableError())
+        .mockRejectedValueOnce(new NonRetryableError())
+        .mockResolvedValueOnce(undefined);
+    await new QueueConsumer(broker, { name: fixedQueue }, { handle }, logger).register();
+    const receive = channel.consume.mock.calls[0][1];
+    const retry = delivery('1');
+    const permanent = delivery('2');
+    const malformed = delivery('not JSON');
+    const success = delivery('3');
+
+    await receive(retry);
+    await receive(permanent);
+    await receive(malformed);
+    await receive(success);
+
+    expect(channel.reject.mock.calls).toEqual([[retry, true]]);
+    expect(channel.nack.mock.calls).toEqual([[permanent, false, false], [malformed, false, false]]);
+    expect(channel.ack.mock.calls).toEqual([[success, undefined]]);
+});
+
+test.each(['consumeQueue', 'consumeRpcQueue'] as const)('%s rejects handler failures for counted retries only once', async (register) => {
+    const channel = new FakeChannel('consumer');
+    const { broker } = await setup([new FakeConnection([channel])], { consumers: { requeueOnHandlerError: true } });
+    await broker.assertQueue({ name: fixedQueue, options: exclusiveQueue });
+    const fail = () => { throw new Error('handler failure'); };
+    await broker[register](fixedQueue, fail);
+    await broker[register](fixedQueue, fail, { noAck: true });
+    const message = delivery('retry');
+    await channel.consume.mock.calls[0][1](message);
+    await channel.consume.mock.calls[1][1](delivery('already acknowledged'));
+
+    expect(channel.reject.mock.calls).toEqual([[message, true]]);
+    expect(channel.nack).not.toHaveBeenCalled();
+});
+
+test('preserves the default discard policy and explicit nack semantics for queue and RPC handlers', async () => {
+    const channel = new FakeChannel('consumer');
+    const { broker } = await setup([new FakeConnection([channel])]);
+    await broker.assertQueue({ name: fixedQueue, options: exclusiveQueue });
+    await broker.consumeQueue(fixedQueue, () => { throw new Error('failed'); });
+    await broker.consumeQueue(fixedQueue, (_, ctx) => ctx.nack(true, true));
+    await broker.consumeRpcQueue(fixedQueue, (_, ctx) => ctx.nack());
+    const failed = delivery('failed');
+    const batch = delivery('batch');
+    const rpc = delivery('rpc');
+    await channel.consume.mock.calls[0][1](failed);
+    await channel.consume.mock.calls[1][1](batch);
+    await channel.consume.mock.calls[2][1](rpc);
+
+    expect(channel.nack.mock.calls).toEqual([[failed, false, false], [batch, true, true], [rpc, false, true]]);
+    expect(channel.reject).not.toHaveBeenCalled();
 });
 
 test.each(['ack', 'nack', 'reject', 'handler error'] as const)(

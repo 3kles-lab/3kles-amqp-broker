@@ -32,9 +32,15 @@ const defaultLogger = pino({
 });
 
 function isRecoverableForcedClose(message: string): boolean {
-    // RabbitMQ also uses CONNECTION_FORCED when a node stops or enters maintenance.
-    return message.startsWith(`${forcedCloseReplyPrefix}broker forced connection closure with reason '`)
-        || message === `${forcedCloseReplyPrefix}Node was put into maintenance mode"`;
+    if (!message.startsWith(forcedCloseReplyPrefix) || !message.endsWith('"')) {
+        return false;
+    }
+
+    const reason = message.slice(forcedCloseReplyPrefix.length, -1);
+    return reason.startsWith('broker forced connection closure with reason \'')
+        || reason === 'Node was put into maintenance mode'
+        // RabbitMQ 4.4.2 uses the same reason for vhost and topic permission changes.
+        || /^permissions of user '.*' in vhost '.*' were (?:changed|cleared)$/.test(reason);
 }
 
 export class ConnectionManager extends EventEmitter {
