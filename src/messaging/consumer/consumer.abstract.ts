@@ -1,6 +1,5 @@
 import { ConsumeMessage } from 'amqplib';
 import { RetryableError } from '../errors/retryable.error';
-import { NonRetryableError } from '../errors/non-retryable.error';
 import { MessageBroker } from '../../message-broker';
 import { ConsumeContext } from '../../types/consumer';
 import { AssertQueueInput } from '../../types/queue';
@@ -41,11 +40,18 @@ export abstract class AbstractConsumer<TPayload> implements IConsumer {
             await this.handler.handle(payload, context);
             ctx.ack();
         } catch (error) {
-            this.handleError(error, ctx.nack);
+            this.handleError(error, (allUpTo, requeue) => {
+                // Since RabbitMQ 4.3 only basic.reject counts a requeued failure towards the quorum delivery limit.
+                if (requeue && !allUpTo) {
+                    ctx.reject(true);
+                } else {
+                    ctx.nack(allUpTo, requeue);
+                }
+            });
         }
     }
 
-    protected handleError(error: unknown, nack: (allUpTo?: boolean, requeue?: boolean) => void): void {
+    protected handleError(error: unknown, settleFailure: ConsumeContext['nack']): void {
         if (error instanceof Error) {
             this.logger.error?.(error.message, {
                 message: error.message,
@@ -58,15 +64,6 @@ export abstract class AbstractConsumer<TPayload> implements IConsumer {
             });
         }
 
-        if (error instanceof RetryableError) {
-            nack(false, true);
-            return;
-        }
-        if (error instanceof NonRetryableError) {
-            nack(false, false);
-            return;
-        }
-
-        nack(false, false);
+        settleFailure(false, error instanceof RetryableError);
     }
 }

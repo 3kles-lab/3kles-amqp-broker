@@ -752,8 +752,11 @@ export class MessageBroker extends EventEmitter {
             this.logger.error({ err, consumerId: consumer.id, queue: consumer.queue }, '[AMQP] Message handler failed');
 
             if (!context.settled && consumer.options?.noAck !== true) {
-                const requeue = this.config.consumers?.requeueOnHandlerError ?? false;
-                context.nack(false, requeue);
+                if (this.config.consumers?.requeueOnHandlerError) {
+                    context.reject(true);
+                } else {
+                    context.nack(false, false);
+                }
             }
 
             this.emitSafe('consumer_error', new AmqpConsumerError('[AMQP] Consumer handler failed', err));
@@ -912,7 +915,7 @@ export class MessageBroker extends EventEmitter {
         const replyQueue = await channel.assertQueue(queueName, {
             exclusive: !queueName,
             autoDelete: !queueName,
-            durable: false,
+            durable: !!queueName,
         });
 
         const result = await channel.consume(
@@ -986,8 +989,8 @@ export class MessageBroker extends EventEmitter {
                 } catch (err) {
                     this.logger.error({ err, queue }, '[AMQP] RPC handler failed');
 
-                    if (!ctx.settled) {
-                        ctx.nack(true);
+                    if (!ctx.settled && options?.noAck !== true) {
+                        ctx.reject(true);
                     }
                 }
             },
