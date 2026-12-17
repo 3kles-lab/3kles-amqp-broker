@@ -26,7 +26,6 @@ it for this broker.
 
 Run `npm test` for the unit tests. Set `AMQP_TEST_URL` to a dedicated RabbitMQ
 instance with a positive server heartbeat to include the integration tests.
-GitLab CI runs both suites against a temporary RabbitMQ 4.4.2 service.
 
 ## Confirmed publications
 

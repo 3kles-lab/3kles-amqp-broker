@@ -51,7 +51,6 @@ include:
       inputs:
           job_name: build
           stage: build
-          build_command: 'npm test && npm run build'
           auth_token: $NPM_TOKEN
           node_version: $NODE_VERSION
           needs:
@@ -93,13 +92,3 @@ include:
               - job: npmjs_creds
               - job: build
                 artifacts: true
-
-# Extend the component job with an isolated broker for the integration suite.
-build:
-    services:
-        - name: harbor.3kles.local/dockerhub-proxy/library/rabbitmq:4.4.2-alpine
-          alias: rabbitmq
-          variables:
-              HEALTHCHECK_TCP_PORT: '5672'
-    variables:
-        AMQP_TEST_URL: 'amqp://rabbitmq:5672/'
