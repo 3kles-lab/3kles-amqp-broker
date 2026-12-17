@@ -1,3 +1,10 @@
+## [3.4.3](http://gitlab.3kles.local/3kles/lib/corejs/3kles-amqp-broker/compare/v3.4.2...v3.4.3) (2026-12-17)
+
+
+### Bug Fixes
+
+* **amqp:** restore RabbitMQ 4.4 compatibility for RPC, retries and reconnection ([ffdc031](http://gitlab.3kles.local/3kles/lib/corejs/3kles-amqp-broker/commit/ffdc031238178dcffb512dc7346b17cb52016dd7))
+
 ## [3.4.2](http://gitlab.3kles.local/3kles/lib/corejs/3kles-amqp-broker/compare/v3.4.1...v3.4.2) (2026-12-15)
 
 
