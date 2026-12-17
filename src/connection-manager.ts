@@ -5,7 +5,7 @@ import { hostname } from 'os';
 import pino, { Logger } from 'pino';
 import { err as errSerializer } from 'pino-std-serializers';
 
-import { ConnectionManagerConfig, ConnectionState } from './types/connection';
+import type { AmqpSocketOptions, ConnectionManagerConfig, ConnectionState } from './types/connection';
 import { reconnectDelayWithJitter } from './utils/delay';
 import { AmqpConnectionError } from './errors';
 
@@ -23,9 +23,9 @@ const defaultLogger = pino({
                 type: e.type,
                 message: e.message,
                 stack: e.stack,
-                code: (e as any).code,
-                classId: (e as any).classId,
-                methodId: (e as any).methodId,
+                code: e.code,
+                classId: e.classId,
+                methodId: e.methodId,
             };
         },
     },
@@ -63,7 +63,13 @@ export class ConnectionManager extends EventEmitter {
 
         const manager = new ConnectionManager(name, config);
         this.instances.set(name, manager);
-        await manager.connect();
+        try {
+            await manager.connect();
+            config.connection.socketOptions?.signal?.throwIfAborted();
+        } catch (err) {
+            this.instances.delete(name);
+            throw err;
+        }
         if (config.enableGracefulShutdown !== false) {
             manager.enableGracefulShutdown();
         }
@@ -147,8 +153,14 @@ export class ConnectionManager extends EventEmitter {
         }
 
         const controller = new AbortController();
-        const promise = this.connectLoop(controller.signal).finally(() => {
+        const callerSignal = this.config.connection.socketOptions?.signal;
+        // Cancellation must also stop the retry delay and any later handshake.
+        const signal = callerSignal ? AbortSignal.any([callerSignal, controller.signal]) : controller.signal;
+        const promise = this.connectLoop(signal).finally(() => {
             this.connectAttempt = undefined;
+            if (signal.aborted && !this.connection) {
+                this.state = 'disconnected';
+            }
         });
         this.connectAttempt = { controller, promise };
 
@@ -171,7 +183,7 @@ export class ConnectionManager extends EventEmitter {
         }
 
         this.state = 'disconnected';
-        this.emit('disconnected');
+        this.notifyDisconnected();
     }
 
     private async closeConnection(conn: ChannelModel): Promise<void> {
@@ -244,12 +256,15 @@ export class ConnectionManager extends EventEmitter {
 
     private openConnection(signal: AbortSignal): Promise<ChannelModel> {
         const connection = this.config.connection;
-        const socketOptions = connection.socketOptions as { signal?: AbortSignal } | undefined;
-        return connect('url' in connection ? connection.url : connection.options, {
+        const { socketOptions } = connection;
+        const options: AmqpSocketOptions = {
             ...socketOptions,
+            // Native recovery replaces the 'close' event used by our forced-close policy.
+            recovery: false,
             clientProperties: this.buildClientProperties(),
-            signal: socketOptions?.signal ? AbortSignal.any([socketOptions.signal, signal]) : signal,
-        });
+            signal,
+        };
+        return connect('url' in connection ? connection.url : connection.options, options);
     }
 
     private bindConnectionEvents(conn: ChannelModel): void {
@@ -277,7 +292,8 @@ export class ConnectionManager extends EventEmitter {
             }
             this.connection = null;
 
-            const reconnect = err?.code !== connectionForcedCode || isRecoverableForcedClose(err.message);
+            const reconnect = !this.config.connection.socketOptions?.signal?.aborted
+                && (err?.code !== connectionForcedCode || isRecoverableForcedClose(err.message));
             this.logger.warn({ connection: this.name, reason: err?.message, code: err?.code, reconnect }, '[AMQP] Connection closed');
             if (!reconnect) {
                 void this.disconnect();
@@ -285,10 +301,20 @@ export class ConnectionManager extends EventEmitter {
             }
 
             this.state = 'reconnecting';
-            this.emit('disconnected');
+            this.notifyDisconnected();
 
             void this.connect();
         });
+    }
+
+    private notifyDisconnected(): void {
+        try {
+            this.emit('disconnected');
+        } catch (err) {
+            const error = err instanceof Error ? err : new Error(String(err));
+            this.logger.error({ err: error, connection: this.name }, '[AMQP] Disconnected listener failed');
+            this.emitSafe('connection_error', error);
+        }
     }
 
     private buildClientProperties(): Record<string, string | undefined> {

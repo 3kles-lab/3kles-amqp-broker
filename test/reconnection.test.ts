@@ -1,6 +1,7 @@
-import { ChannelModel, connect, ConsumeMessage, Options } from 'amqplib';
+import { Channel, ChannelModel, connect, ConsumeMessage, Options } from 'amqplib';
 import { EventEmitter, once } from 'events';
 import { setTimeout as wait } from 'node:timers/promises';
+import pino from 'pino';
 import { ConnectionManager } from '../src/connection-manager';
 import { AmqpRpcTimeoutError } from '../src/errors';
 import { MessageBroker } from '../src/message-broker';
@@ -8,6 +9,7 @@ import { QueueConsumer } from '../src/messaging/consumer/queue.consumer';
 import { NonRetryableError } from '../src/messaging/errors/non-retryable.error';
 import { RetryableError } from '../src/messaging/errors/retryable.error';
 import type { BrokerConfig } from '../src/types/broker';
+import type { AmqpConnectionConfig, AmqpSocketOptions } from '../src/types/connection';
 import { reconnectDelayWithJitter } from '../src/utils/delay';
 
 jest.mock('amqplib', () => ({ connect: jest.fn() }));
@@ -18,7 +20,7 @@ jest.mock('../src/utils/delay', () => ({
 
 const exclusiveQueue: Options.AssertQueue = { exclusive: true, durable: false };
 const fixedQueue = 'events.exclusive';
-const logger = { debug: jest.fn(), info: jest.fn(), warn: jest.fn(), error: jest.fn() };
+const logger = Object.assign(pino({ level: 'silent' }), { debug: jest.fn(), info: jest.fn(), warn: jest.fn(), error: jest.fn() });
 
 class FakeChannel extends EventEmitter {
     private readonly activeConsumers = new Map<string, string>();
@@ -51,11 +53,11 @@ class FakeChannel extends EventEmitter {
         return { queue, messageCount: 0, consumerCount: 0 };
     });
 
-    bindQueue = jest.fn(async (queue: string, _exchange: string, _routingKey: string, _args?: object) => {
+    bindQueue = jest.fn<Promise<void>, Parameters<Channel['bindQueue']>>(async (queue) => {
         this.requireQueue(queue);
     });
 
-    unbindQueue = jest.fn(async (queue: string, _exchange: string, _routingKey: string, _args?: object) => {
+    unbindQueue = jest.fn<Promise<void>, Parameters<Channel['unbindQueue']>>(async (queue) => {
         this.requireQueue(queue);
     });
 
@@ -77,11 +79,11 @@ class FakeChannel extends EventEmitter {
     nack = jest.fn();
     reject = jest.fn();
 
-    sendToQueue = jest.fn((queue: string, _message: Buffer, _options: Options.Publish) => {
+    sendToQueue = jest.fn<boolean, Parameters<Channel['sendToQueue']>>((queue) => {
         this.requireQueue(queue);
         return true;
     });
-    publish = jest.fn((_exchange: string, _routingKey: string, _message: Buffer, _options: Options.Publish) => true);
+    publish = jest.fn<boolean, Parameters<Channel['publish']>>(() => true);
 
     close = jest.fn(async () => {
         if (!this.closed) {
@@ -134,7 +136,11 @@ class FakeConnection extends EventEmitter {
 
 let nextManagerId = 0;
 
-async function setup(connections: FakeConnection[], options: Pick<BrokerConfig, 'rpc' | 'confirm' | 'consumers'> = {}) {
+async function setup(
+    connections: FakeConnection[],
+    options: Pick<BrokerConfig, 'rpc' | 'confirm' | 'consumers'> = {},
+    connectionConfig: AmqpConnectionConfig = { url: 'amqp://unused' },
+) {
     const connectMock = jest.mocked(connect);
     connectMock.mockReset();
     for (const connection of connections) {
@@ -143,13 +149,13 @@ async function setup(connections: FakeConnection[], options: Pick<BrokerConfig, 
 
     const name = `reconnect-${++nextManagerId}`;
     const connectionManager = await ConnectionManager.create(name, {
-        connection: { url: 'amqp://unused' },
+        connection: connectionConfig,
         enableGracefulShutdown: false,
-        logger: logger as any,
+        logger,
     });
     const broker = await MessageBroker.create(name, {
         connectionManager,
-        logger: logger as any,
+        logger,
         rpc: { enabled: false },
         ...options,
     });
@@ -185,6 +191,84 @@ function forcedClose(replyText: string) {
 }
 
 beforeEach(() => jest.clearAllMocks());
+
+test.each([true, { waitForConnect: false }])('keeps recovery under ConnectionManager control when given %j', async (recovery) => {
+    const initial = new FakeConnection([new FakeChannel('initial')]);
+    const replacement = new FakeConnection([new FakeChannel('replacement')]);
+    const socketOptions = { recovery, rejectUnauthorized: true, ca: Buffer.from('CA') };
+    const { connectionManager, broker } = await setup([initial, replacement], {}, {
+        url: 'amqps://unused/vhost?heartbeat=0',
+        // @ts-expect-error JavaScript callers can still pass native recovery settings.
+        socketOptions,
+    });
+
+    const restarted = once(broker, 'started');
+    initial.drop();
+    await restarted;
+    expect(connect).toHaveBeenCalledTimes(2);
+    for (const [target, options] of jest.mocked(connect).mock.calls) {
+        expect(target).toBe('amqps://unused/vhost?heartbeat=0');
+        expect(options).toMatchObject({ recovery: false, rejectUnauthorized: true, ca: socketOptions.ca });
+    }
+    expect(socketOptions.recovery).toBe(recovery);
+
+    replacement.drop(forcedClose('Closed via management plugin'));
+    expect(connectionManager.currentState).toBe('disconnected');
+    expect(broker.started).toBe(false);
+    expect(connect).toHaveBeenCalledTimes(2);
+});
+
+test.each([undefined, 0, 15])('preserves heartbeat %s and TCP options', async (heartbeat) => {
+    const options = Object.freeze(heartbeat === undefined ? { hostname: 'unused' } : { hostname: 'unused', heartbeat });
+    const initial = new FakeConnection([new FakeChannel('initial')]);
+    const { connectionManager } = await setup([initial], {}, {
+        options,
+        socketOptions: { family: 4, localAddress: '127.0.0.1' },
+    });
+
+    const [target, socketOptions] = jest.mocked(connect).mock.calls[0];
+    expect(target).toStrictEqual(options);
+    expect(socketOptions).toMatchObject({ family: 4, localAddress: '127.0.0.1', recovery: false });
+    await connectionManager.disconnect();
+});
+
+test('a cancelled first connection rejects without retrying or reserving its name', async () => {
+    const name = `reconnect-${++nextManagerId}`;
+    const reason = new Error('cancel startup');
+    const config = { connection: { url: 'amqp://unused' }, enableGracefulShutdown: false, logger };
+    const connectMock = jest.mocked(connect).mockReset();
+    await expect(ConnectionManager.create(name, {
+        ...config,
+        connection: { ...config.connection, socketOptions: { signal: AbortSignal.abort(reason) } },
+    })).rejects.toBe(reason);
+    expect(connectMock).not.toHaveBeenCalled();
+
+    connectMock.mockResolvedValueOnce(new FakeConnection([]) as unknown as ChannelModel);
+    const manager = await ConnectionManager.create(name, config);
+    await manager.disconnect();
+});
+
+test('caller cancellation interrupts reconnect backoff and prevents another handshake', async () => {
+    const controller = new AbortController();
+    const initial = new FakeConnection([new FakeChannel('initial')]);
+    const { connectionManager } = await setup([initial], {}, {
+        url: 'amqp://unused',
+        socketOptions: { signal: controller.signal },
+    });
+    jest.mocked(connect).mockRejectedValueOnce(new Error('Connection refused'));
+    const scheduled = waitForRetry(30_000);
+    initial.drop();
+    const reconnect = connectionManager.connect();
+    await scheduled;
+    const [, socketOptions] = jest.mocked(connect).mock.calls[1];
+    const { signal }: AmqpSocketOptions = socketOptions;
+    expect(signal.aborted).toBe(false);
+    controller.abort();
+    await reconnect;
+    expect(signal.aborted).toBe(true);
+    expect(connectionManager.currentState).toBe('disconnected');
+    expect(connect).toHaveBeenCalledTimes(2);
+});
 
 test.each([
     'Closed via management plugin',
@@ -465,13 +549,13 @@ test('a throwing started listener leaves the initialized broker channel usable',
     expect(broker.currentChannel).toBe(second);
 });
 
-test('a throwing connected listener is reported without interrupting automatic recovery', async () => {
+test.each(['connected', 'disconnected'])('a throwing %s listener is reported without interrupting automatic recovery', async (event) => {
     const initial = new FakeConnection([new FakeChannel('first')]);
     const second = new FakeChannel('second');
     const replacement = new FakeConnection([second]);
     const { broker, connectionManager } = await setup([initial, replacement]);
-    const listenerError = new Error('Connected listener failed');
-    connectionManager.once('connected', () => { throw listenerError; });
+    const listenerError = new Error(`${event} listener failed`);
+    connectionManager.once(event, () => { throw listenerError; });
     const reported = once(connectionManager, 'connection_error');
     const recovered = once(broker, 'started');
 
@@ -490,7 +574,7 @@ test('disconnect cancels an AMQP handshake and closes a connection that arrives 
     const { broker, connectionManager } = await setup([initial]);
     const handshake = holdHandler();
     let signal: AbortSignal | undefined;
-    jest.mocked(connect).mockImplementationOnce(async (_target, socketOptions) => {
+    jest.mocked(connect).mockImplementationOnce(async (_target, socketOptions?: AmqpSocketOptions) => {
         signal = socketOptions?.signal;
         await handshake.waiting;
         return late as unknown as ChannelModel;

@@ -1,6 +1,7 @@
 build
 node_modules
 src
+test
 index.ts
 tsconfig.json
 eslintrc.json

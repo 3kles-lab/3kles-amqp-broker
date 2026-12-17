@@ -1,14 +1,21 @@
-import { Options } from 'amqplib';
+import type { Options, SocketOptions } from 'amqplib';
+import type { TcpNetConnectOpts } from 'node:net';
 import { Logger } from 'pino';
+
+// amqplib forwards options to net.connect or tls.connect. The AMQP target supplies the port.
+export type AmqpSocketOptions = SocketOptions & Partial<TcpNetConnectOpts> & {
+    /** ConnectionManager owns reconnects and restores the broker after a disconnect. */
+    recovery?: false;
+};
 
 export type AmqpConnectionConfig =
     | {
           url: string;
-          socketOptions?: unknown;
+          socketOptions?: AmqpSocketOptions;
       }
     | {
           options: Options.Connect;
-          socketOptions?: unknown;
+          socketOptions?: AmqpSocketOptions;
       };
 
 export interface ConnectionClientProperties {

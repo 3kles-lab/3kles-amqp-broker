@@ -2,6 +2,32 @@
 
 This package contains interface and class to manage AMQP Broker
 
+## Upgrading from 3.x to 4.0.0
+
+Version 4 uses [amqplib 2.4.4](https://github.com/amqp-node/amqplib/blob/v2.4.4/CHANGELOG.md)
+and its bundled TypeScript declarations. Remove `@types/amqplib` if you installed
+it for this broker.
+
+- **Heartbeat** — `heartbeat: 0` and `?heartbeat=0` now disable heartbeats.
+  Remove the option or query parameter to accept RabbitMQ's proposal as before.
+  A positive value still requests a heartbeat interval in seconds.
+  `connectionConfigFromEnv` forwards `RABBITMQ_URL` unchanged.
+- **Connection types** — Use `manager.currentConnection.on(...)` for events.
+  The nested `.connection` object only exposes `serverProperties` in the
+  public types. Use `manager.currentState` to check the connection lifecycle.
+- **Socket options** — `AmqpSocketOptions` accepts AMQP, TCP and TLS options.
+  Only `ConnectionManager` handles reconnects. It overrides native
+  `socketOptions.recovery` with `false` on every attempt to preserve channel
+  restoration and administrative shutdown. Aborting `socketOptions.signal`
+  stops retries. If the first connection is cancelled, `create()` rejects
+  with the abort reason and the name can be reused.
+
+## Running the tests
+
+Run `npm test` for the unit tests. Set `AMQP_TEST_URL` to a dedicated RabbitMQ
+instance with a positive server heartbeat to include the integration tests.
+GitLab CI runs both suites against a temporary RabbitMQ 4.4.2 service.
+
 ## Confirmed publications
 
 Enable `confirm` on the broker to wait for RabbitMQ's confirmation and detect
